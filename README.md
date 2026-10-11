@@ -94,7 +94,9 @@ profile handling (you'll get a note at startup; use it as `--aux`/`--aux-from` i
   everything if audio stops flowing.
 - Waiting is event-driven, with no polling: CoreAudio notifies the program when devices are
   added or removed and when a watched device's sample rate changes (that's how Bluetooth
-  profile switches are detected). `-v` logs every notification, e.g.
+  profile switches are detected), and keys and signals wake it directly. Waiting for a device
+  costs no wake-ups at all; while running, the watchdog checks once a second that audio is
+  still flowing, since audio stopping doesn't always come with a notification. `-v` logs every notification, e.g.
   `(CoreAudio: device list changed)`. If a device connects or disconnects and no such line
   appears, notifications aren't reaching the program, and it won't notice; please report that,
   with the macOS version.

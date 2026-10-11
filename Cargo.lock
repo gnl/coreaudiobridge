@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "coreaudiobridge"
-version = "0.1.0"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "assert_no_alloc",

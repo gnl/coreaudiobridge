@@ -31,7 +31,9 @@ const STALL_MS: u64 = 2500; // no callbacks for this long -> rebuild everything
 const REPORT: Duration = Duration::from_secs(5); // status / glitch report interval
 const GRACE: Duration = Duration::from_secs(3); // glitches right after a (re)start are just streams settling
 const SWITCH_MARGIN: Duration = Duration::from_millis(500); // extra wait after a Bluetooth profile switch
-const TICK: Duration = Duration::from_millis(50);
+// While running, the watchdog looks this often. It's the only timed wake-up: everything else
+// (keys, signals, CoreAudio notifications) wakes the control loop directly.
+const CHECK: Duration = Duration::from_millis(250);
 // Retrying a device that's there but not ready (still connecting): that state is short and each
 // try is one device lookup, so retry briskly. Anything that actually failed (e.g. a device that
 // wouldn't open) is retried slowly, so a Bluetooth mic that keeps failing doesn't flap its profile.
@@ -106,40 +108,40 @@ struct Cli {
     /// Aux device for both directions: name (substring, case-insensitive) or number from --list
     #[arg(long, conflicts_with_all = ["aux_to", "aux_from"])]
     aux: Option<String>,
-    /// Aux device the send direction plays into (instead of --aux)
-    #[arg(long)]
-    aux_to: Option<String>,
     /// Aux device the return direction captures from (instead of --aux)
     #[arg(long)]
     aux_from: Option<String>,
+    /// Channels of the aux device to capture the return direction from [default: 1,2]
+    #[arg(long)]
+    aux_from_ch: Option<Chans>,
+    /// Aux device the send direction plays into (instead of --aux)
+    #[arg(long)]
+    aux_to: Option<String>,
+    /// Channels of the aux device to play the send direction into [default: 1,2]
+    #[arg(long)]
+    aux_to_ch: Option<Chans>,
     /// Device whose audio is sent to the aux device
     #[arg(long)]
     send_from: Option<String>,
     /// Channels of --send-from to take [default: 1,2]
     #[arg(long)]
     send_ch: Option<Chans>,
-    /// Channels of the aux device to play the send direction into [default: 1,2]
-    #[arg(long)]
-    aux_to_ch: Option<Chans>,
     /// Device the aux device's audio is returned to
     #[arg(long)]
     return_to: Option<String>,
-    /// Channels of the aux device to capture the return direction from [default: 1,2]
-    #[arg(long)]
-    aux_from_ch: Option<Chans>,
     /// Channels of --return-to to write the return direction to [default: 1,2]
     #[arg(long)]
     return_ch: Option<Chans>,
     /// Buffer between the two clocks, per direction, in ms; raised automatically if the
     /// devices' chunk sizes need more
-    #[arg(long, default_value_t = 8.0, value_parser = bounded(0.0, 1000.0))]
+    #[arg(long, default_value_t = 4.0, value_parser = bounded(0.0, 1000.0))]
     latency_ms: f64,
     /// Frames per callback (16-4096); devices that can't go that low use their own minimum
     /// (-v shows what each device accepted)
-    #[arg(long, default_value_t = 128, value_parser = clap::value_parser!(u32).range(16..=4096))]
+    #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u32).range(16..=4096))]
     blocksize: u32,
     /// Max seconds to wait for a Bluetooth device to switch profiles; usually much less is needed
-    #[arg(long, default_value_t = 5.0, value_parser = bounded(0.0, 60.0))]
+    #[arg(long, default_value_t = 4.0, value_parser = bounded(0.0, 60.0))]
     settle: f64,
     /// Mode to start in when both directions are configured: 1 = one-way, 2 = two-way [default: 1]
     #[arg(long, value_enum)]
@@ -422,8 +424,10 @@ enum Exit {
     Quit,
 }
 
-/// Counts CoreAudio change notifications (devices added or removed, a watched device's sample
-/// rate changing), so waiting code can sleep until something actually changes instead of polling.
+/// Counts everything the control loop reacts to: CoreAudio notifications (devices added or
+/// removed, a watched device's sample rate changing), key presses and signals. Waiting code sleeps
+/// until the count moves instead of polling. Whoever bumps it sets any flags first, so a waiter
+/// that reads the count *before* checking the flags can't miss an event.
 #[derive(Default)]
 struct Changes {
     count: Mutex<u64>,
@@ -438,10 +442,14 @@ impl Changes {
     fn seen(&self) -> u64 {
         *self.count.lock().unwrap_or_else(|e| e.into_inner())
     }
-    /// Wait up to `timeout` for the count to move past `seen`; true if it did.
-    fn wait(&self, seen: u64, timeout: Duration) -> bool {
+    /// Wait for the count to move past `seen`, for at most `timeout` (`None`: no limit); true if
+    /// it moved.
+    fn wait(&self, seen: u64, timeout: Option<Duration>) -> bool {
         let guard = self.count.lock().unwrap_or_else(|e| e.into_inner());
-        let (guard, _) = self.cv.wait_timeout_while(guard, timeout, |n| *n == seen).unwrap_or_else(|e| e.into_inner());
+        let guard = match timeout {
+            Some(t) => self.cv.wait_timeout_while(guard, t, |n| *n == seen).unwrap_or_else(|e| e.into_inner()).0,
+            None => self.cv.wait_while(guard, |n| *n == seen).unwrap_or_else(|e| e.into_inner()),
+        };
         *guard != seen
     }
 }
@@ -467,7 +475,7 @@ struct Engine {
     two_way: bool,
     toggle: Arc<AtomicBool>, // set by SIGUSR1
     quit: Arc<AtomicBool>,
-    changes: Arc<Changes>, // bumped by CoreAudio notifications
+    changes: Arc<Changes>, // wakes the control loop: CoreAudio notifications, keys, signals
 }
 
 impl Engine {
@@ -497,9 +505,19 @@ impl Engine {
 
     /// Sleep up to `d`, waking early for a quit or mode request.
     fn nap(&self, d: Duration) {
+        self.sleep_unless(d, || self.request().is_some());
+    }
+
+    /// Sleep up to `d`, or until `stop()` is true; it's checked whenever the control loop is woken.
+    fn sleep_unless(&self, d: Duration, stop: impl Fn() -> bool) {
         let t0 = Instant::now();
-        while t0.elapsed() < d && self.request().is_none() {
-            thread::sleep(TICK);
+        loop {
+            let seen = self.changes.seen(); // before checking, so an event in between isn't missed
+            let left = d.saturating_sub(t0.elapsed());
+            if stop() || left.is_zero() {
+                return;
+            }
+            self.changes.wait(seen, Some(left));
         }
     }
 
@@ -518,8 +536,11 @@ impl Engine {
         let mut seen_device = false;
         // Event-driven: look at the device once, then sleep until CoreAudio reports a change to its
         // sample rate or to the device list (a profile switch may also replace the device object).
-        while t0.elapsed() < deadline && !self.quit.load(Relaxed) {
-            let seen = self.changes.seen();
+        loop {
+            let seen = self.changes.seen(); // before checking quit, so a Ctrl-C in between isn't missed
+            if t0.elapsed() >= deadline || self.quit.load(Relaxed) {
+                break;
+            }
             let (dev, gone) = match devices().map(|d| find_device(&d, name, Dir::Out)) {
                 Ok(Ok(d)) if d.rate > 0.0 => (Some(d), false),
                 Ok(Err(StartError::Absent(_))) => (None, true),
@@ -545,13 +566,13 @@ impl Engine {
                 }
                 // No notification says when a not-ready device becomes ready, so look again soon.
                 let limit = if gone { deadline } else { RETRY_NOT_READY };
-                self.sleep_until_change(seen, limit.min(deadline.saturating_sub(t0.elapsed())));
+                self.changes.wait(seen, Some(limit.min(deadline.saturating_sub(t0.elapsed()))));
                 continue;
             };
             seen_device = true;
             match extreme {
                 Some(x) if (to_call && r < x) || (!to_call && r > x) => {
-                    thread::sleep(SWITCH_MARGIN);
+                    self.sleep_unless(SWITCH_MARGIN, || self.quit.load(Relaxed));
                     log(format!(
                         "{name} is in its {profile} profile ({x:.0} -> {r:.0} Hz) after {:.1}s",
                         t0.elapsed().as_secs_f64()
@@ -561,22 +582,11 @@ impl Engine {
                 Some(x) => extreme = Some(if to_call { x.max(r) } else { x.min(r) }),
                 None => extreme = Some(r),
             }
-            self.sleep_until_change(seen, deadline.saturating_sub(t0.elapsed()));
+            // Until a notification, a key or a signal (Ctrl-C ends the loop), or the deadline.
+            self.changes.wait(seen, Some(deadline.saturating_sub(t0.elapsed())));
         }
         if !self.quit.load(Relaxed) {
             log(format!("didn't see {name} switch to its {profile} profile within {}s; carrying on", self.a.settle));
-        }
-    }
-
-    /// Sleep until a CoreAudio change notification arrives (count moves past `seen`), Ctrl-C, or
-    /// `limit` passes. The 50 ms ticks only check the quit flag (set from a signal handler, which
-    /// can't wake us directly); devices are never queried here.
-    fn sleep_until_change(&self, seen: u64, limit: Duration) {
-        let t0 = Instant::now();
-        while t0.elapsed() < limit && !self.quit.load(Relaxed) {
-            if self.changes.wait(seen, TICK.min(limit.saturating_sub(t0.elapsed()))) {
-                return;
-            }
         }
     }
 
@@ -734,65 +744,88 @@ impl Engine {
     /// that vanished while they were being opened is noticed too.
     fn monitor(&mut self, mut changes_seen: u64) -> Exit {
         let t0 = Instant::now();
+        let mut next_check = CHECK;
         let mut next_report = REPORT;
         let mut settled = false;
-        let mut seen = vec![(0u64, 0u64, 0u64); self.bridges.len()];
+        let mut glitches = vec![(0u64, 0u64, 0u64); self.bridges.len()];
         let mut snap: Vec<(u64, u64, Instant)> = self
             .bridges
             .iter()
             .map(|b| (b.in_frames.load(Relaxed), b.out_frames.load(Relaxed), t0))
             .collect();
         loop {
-            thread::sleep(TICK);
+            let now_seen = self.changes.seen(); // read before checking requests, so none slips through
             if let Some(x) = self.request() {
                 return x;
             }
-            if self.changes.seen() != changes_seen {
-                changes_seen = self.changes.seen();
+            if now_seen != changes_seen {
+                changes_seen = now_seen;
                 if let Some(name) = self.gone_device() {
                     log(format!("{name} disappeared"));
                     return Exit::Gone;
                 }
             }
-            let now = now_ms();
-            for b in &self.bridges {
-                if b.failed.load(Relaxed) {
-                    log(format!("[{}] internal error in the audio callback; restarting", b.name));
-                    return Exit::Fault;
-                }
-                let last = b.in_last_ms.load(Relaxed).min(b.out_last_ms.load(Relaxed));
-                if now.saturating_sub(last) > STALL_MS {
-                    log(format!("[{}] audio stopped flowing (device disconnected or reconfigured)", b.name));
-                    return Exit::Fault;
-                }
-            }
             let elapsed = t0.elapsed();
-            if !settled && elapsed >= GRACE {
-                settled = true;
-                self.bridges.iter().for_each(|b| b.reset_counters());
-            }
-            if elapsed < next_report {
-                continue;
-            }
-            next_report += REPORT;
-            for (i, b) in self.bridges.iter().enumerate() {
-                let (fi, fo, ts) = snap[i];
-                let dt = ts.elapsed().as_secs_f64();
-                let (ni, no) = (b.in_frames.load(Relaxed), b.out_frames.load(Relaxed));
-                let (mi, mo) = ((ni - fi) as f64 / dt, (no - fo) as f64 / dt);
-                snap[i] = (ni, no, Instant::now());
-                let xr = (b.underruns.load(Relaxed), b.overruns.load(Relaxed), b.resyncs.load(Relaxed));
-                if settled && xr != seen[i] {
-                    seen[i] = xr;
-                    log(format!("[{}] glitches so far: {} underruns, {} overruns, {} resyncs", b.name, xr.0, xr.1, xr.2));
+            if elapsed >= next_check {
+                while next_check <= elapsed {
+                    next_check += CHECK; // (skips checks missed while, e.g., the process was suspended)
                 }
-                let (pin, pout) = b.take_peaks();
-                if self.a.verbose {
-                    log(format!(
-                        "[{}] level in {}, out {} | buffer {:5.1} ms (target {:.0}), drift {:+7.1} ppm, callbacks {mi:.0} -> {mo:.0} Hz",
-                        b.name, dbfs(pin), dbfs(pout), b.fill_s() * 1000.0, b.eff_target() * 1000.0, b.corr() * 1e6
-                    ));
+                if let Some(x) = self.watchdog() {
+                    return x;
                 }
+                if !settled && elapsed >= GRACE {
+                    settled = true;
+                    self.bridges.iter().for_each(|b| b.reset_counters());
+                }
+                if elapsed >= next_report {
+                    while next_report <= elapsed {
+                        next_report += REPORT;
+                    }
+                    self.report(settled, &mut glitches, &mut snap);
+                }
+            }
+            // Sleep until the next check, or until something happens (a key, a signal, a CoreAudio
+            // notification), whichever comes first.
+            self.changes.wait(changes_seen, Some(next_check.saturating_sub(t0.elapsed())));
+        }
+    }
+
+    /// A callback that failed, or audio that stopped flowing without any notification saying why.
+    fn watchdog(&self) -> Option<Exit> {
+        let now = now_ms();
+        for b in &self.bridges {
+            if b.failed.load(Relaxed) {
+                log(format!("[{}] internal error in the audio callback; restarting", b.name));
+                return Some(Exit::Fault);
+            }
+            let last = b.in_last_ms.load(Relaxed).min(b.out_last_ms.load(Relaxed));
+            if now.saturating_sub(last) > STALL_MS {
+                log(format!("[{}] audio stopped flowing (device disconnected or reconfigured)", b.name));
+                return Some(Exit::Fault);
+            }
+        }
+        None
+    }
+
+    /// Glitch counts when they change (once settled), and with -v the levels, buffer and drift.
+    fn report(&self, settled: bool, glitches: &mut [(u64, u64, u64)], snap: &mut [(u64, u64, Instant)]) {
+        for (i, b) in self.bridges.iter().enumerate() {
+            let (fi, fo, ts) = snap[i];
+            let dt = ts.elapsed().as_secs_f64();
+            let (ni, no) = (b.in_frames.load(Relaxed), b.out_frames.load(Relaxed));
+            let (mi, mo) = ((ni - fi) as f64 / dt, (no - fo) as f64 / dt);
+            snap[i] = (ni, no, Instant::now());
+            let xr = (b.underruns.load(Relaxed), b.overruns.load(Relaxed), b.resyncs.load(Relaxed));
+            if settled && xr != glitches[i] {
+                glitches[i] = xr;
+                log(format!("[{}] glitches so far: {} underruns, {} overruns, {} resyncs", b.name, xr.0, xr.1, xr.2));
+            }
+            let (pin, pout) = b.take_peaks();
+            if self.a.verbose {
+                log(format!(
+                    "[{}] level in {}, out {} | buffer {:5.1} ms (target {:.0}), drift {:+7.1} ppm, callbacks {mi:.0} -> {mo:.0} Hz",
+                    b.name, dbfs(pin), dbfs(pout), b.fill_s() * 1000.0, b.eff_target() * 1000.0, b.corr() * 1e6
+                ));
             }
         }
     }
@@ -827,9 +860,9 @@ impl Engine {
                     self.drop_stale_holder(); // its device may have gone while we were busy
                     // Say once what we're waiting for, then keep retrying quietly until that changes.
                     let limit = match e {
-                        StartError::Absent(_) => Duration::MAX,
-                        StartError::NotReady(_) => RETRY_NOT_READY,
-                        _ => RETRY_FAILED,
+                        StartError::Absent(_) => None,
+                        StartError::NotReady(_) => Some(RETRY_NOT_READY),
+                        _ => Some(RETRY_FAILED),
                     };
                     let msg = match e {
                         StartError::Absent(e) => format!("{e:#}..."),
@@ -839,10 +872,12 @@ impl Engine {
                         log(&msg);
                         waiting = Some(msg);
                     }
-                    // A missing device: try again when CoreAudio says the device list changed.
-                    // Otherwise also retry on a timer, since no notification says when it's ready.
-                    let t0 = Instant::now();
-                    while self.request().is_none() && t0.elapsed() < limit && !self.changes.wait(seen, TICK) {}
+                    // A missing device: try again when CoreAudio says the device list changed (or
+                    // on a key or signal), with no timer at all. Otherwise also retry on a timer,
+                    // since no notification says when a device becomes ready.
+                    if self.request().is_none() {
+                        self.changes.wait(seen, limit); // `seen` predates the attempt: nothing is missed
+                    }
                     continue;
                 }
             }
@@ -926,17 +961,23 @@ fn resolve_numbers(a: &mut Cli) -> Result<()> {
     Ok(())
 }
 
-fn read_keys(want_two_way: Arc<AtomicBool>) {
+/// Blocks on the terminal. A key that changes the wanted mode sets it, then wakes the control loop
+/// (a key for the mode it's already in doesn't, so it can't cut a retry back-off short).
+fn read_keys(want_two_way: Arc<AtomicBool>, changes: Arc<Changes>) {
     let mut stdin = std::io::stdin().lock();
     let mut byte = [0u8; 1];
     while let Ok(1) = stdin.read(&mut byte) {
-        match byte[0] {
-            b'1' => want_two_way.store(false, Relaxed),
-            b'2' => want_two_way.store(true, Relaxed),
+        let changed = match byte[0] {
+            b'1' => want_two_way.swap(false, Relaxed),
+            b'2' => !want_two_way.swap(true, Relaxed),
             b' ' => {
                 want_two_way.fetch_xor(true, Relaxed);
+                true
             }
-            _ => {}
+            _ => false,
+        };
+        if changed {
+            changes.bump();
         }
     }
 }
@@ -971,6 +1012,7 @@ fn real_main() -> Result<()> {
 
     let quit = Arc::new(AtomicBool::new(false));
     let toggle = Arc::new(AtomicBool::new(false));
+    let changes = Arc::new(Changes::default());
     {
         use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGUSR1};
         use signal_hook::flag;
@@ -993,10 +1035,14 @@ fn real_main() -> Result<()> {
             flag::register(sig, quit.clone())?;
         }
         flag::register(SIGUSR1, toggle.clone())?;
+        // The flags are set inside the signal handler, which can't safely wake another thread.
+        // This thread gets each signal afterwards (through signal-hook's self-pipe) and does that.
+        let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM, SIGHUP, SIGUSR1])?;
+        let c = changes.clone();
+        thread::spawn(move || signals.forever().for_each(|_| c.bump()));
     }
 
     // Modes only exist with both directions; a single direction is one-way and just runs.
-    let changes = Arc::new(Changes::default());
     let _device_watch = {
         let c = changes.clone();
         let verbose = a.verbose;
@@ -1012,8 +1058,8 @@ fn real_main() -> Result<()> {
     let keys = a.both_directions() && !a.no_keys && interactive();
     let _term = if keys {
         let guard = TermGuard::cbreak();
-        let w = want_two_way.clone();
-        thread::spawn(move || read_keys(w));
+        let (w, c) = (want_two_way.clone(), changes.clone());
+        thread::spawn(move || read_keys(w, c));
         Some(guard)
     } else {
         None

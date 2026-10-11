@@ -1,6 +1,6 @@
 [package]
 name = "coreaudiobridge"
-version = "0.2.0"
+version = "0.2.5"
 edition = "2024"
 description = "Drift-corrected, real-time audio bridge between CoreAudio devices (macOS)"
 
